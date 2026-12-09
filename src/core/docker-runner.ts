@@ -56,6 +56,39 @@ export function getDockerRunnerWorkVolumeName(containerName: string): string {
   return `dgrunner-work-${suffix}`;
 }
 
+export function normalizeDockerSocketGroupId(platform: NodeJS.Platform, output: string): string | null {
+  if (platform === "win32") return "0";
+  if (platform !== "linux" && platform !== "darwin") return null;
+
+  const gid = output.trim();
+  if (!/^\d+$/.test(gid)) return null;
+  const numericGid = Number(gid);
+  return Number.isSafeInteger(numericGid) ? String(numericGid) : null;
+}
+
+async function detectDockerSocketGroupId(): Promise<{ gid: string } | { error: string }> {
+  if (process.platform === "win32") {
+    // Docker Desktop exposes its Linux-engine socket as root:root in runner containers.
+    return { gid: "0" };
+  }
+
+  if (process.platform !== "linux" && process.platform !== "darwin") {
+    return { error: `Automatic Docker socket group detection is unsupported on ${process.platform}.` };
+  }
+
+  const statArgs = process.platform === "darwin" ? ["-f", "%g"] : ["-c", "%g"];
+  const result = await execCommand("stat", [...statArgs, "/var/run/docker.sock"], { timeoutMs: 5000 });
+  const gid = normalizeDockerSocketGroupId(process.platform, result.stdout);
+  if (result.exitCode !== 0 || gid === null) {
+    const details = result.stderr || result.stdout;
+    return {
+      error: `Could not determine the numeric group ID of /var/run/docker.sock.${details ? ` ${details}` : ""}`,
+    };
+  }
+
+  return { gid };
+}
+
 function isMissingDockerObject(output: string): boolean {
   return /no such (?:volume|object)|volume .* not found/i.test(output);
 }
@@ -316,6 +349,13 @@ export async function startDockerRunner(
   const labelsStr = labels.join(",");
   const workVolume = getDockerRunnerWorkVolumeName(containerName);
 
+  let dockerSocketGid: string | undefined;
+  if (options.mountDockerSocket === true) {
+    const socketGroup = await detectDockerSocketGroupId();
+    if ("error" in socketGroup) return { success: false, output: socketGroup.error };
+    dockerSocketGid = socketGroup.gid;
+  }
+
   // Check if container already exists and remove it to prevent conflicts
   const status = await getDockerRunnerStatus(containerName);
   // Verify a persistent volume before removing a prior container with this name.
@@ -390,7 +430,10 @@ export async function startDockerRunner(
     "--restart", "unless-stopped",
   ];
 
-  if (options.mountDockerSocket === true) {
+  if (dockerSocketGid !== undefined) {
+    // The runner image's `docker` group can have a different numeric GID than
+    // the host socket. Add the socket's GID without running the runner as root.
+    dockerArgs.push("--group-add", dockerSocketGid);
     dockerArgs.push("-v", "/var/run/docker.sock:/var/run/docker.sock");
     dockerArgs.push("-e", "DOCKER_HOST=unix:///var/run/docker.sock");
   }

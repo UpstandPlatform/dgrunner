@@ -277,7 +277,7 @@ When running `dgrunner setup` on Windows, you can choose between:
      - **Custom Docker Image** (Any custom organization runner image via `--image`)
    - Distro labels (`ubuntu`, `ubuntu-24.04`, `ubuntu-22.04`, `debian`) are automatically injected into runner labels.
    - Runs genuine Linux/Bash jobs on your Windows machine with automatic restart (`--restart unless-stopped`).
-   - Does not mount the host Docker socket by default. Use `--docker-socket` only when workflows need it; access to that socket can grant control of the Docker host.
+   - Does not mount the host Docker socket by default. Use `--docker-socket` only when workflows need it; dgrunner adds the socket's numeric group to the non-root runner (GID 0 for Windows Docker Desktop). Socket access can grant control of the Docker host.
    - Preserves build caches across container restarts in a dedicated, runner-isolated volume. Re-registering or removing the runner clears a workspace volume only when its dgrunner ownership labels match; existing unlabeled volumes are left untouched.
 3. **WSL2 Linux Environment**
    - Automatically detects all installed WSL distributions (`Ubuntu`, `Debian`, etc.) and allows selecting or installing a new distribution directly from Microsoft Store (`Ubuntu-24.04`, `Debian`, `kali-linux`, `archlinux`).
@@ -340,7 +340,7 @@ dgrunner setup \
 - `--distro <distro>`: Linux distribution preset (`ubuntu-24.04`, `ubuntu-22.04`, `debian`) or WSL distro name.
 - `--image <image>`: Custom Docker runner container image (e.g. `ghcr.io/actions/actions-runner:latest`).
 - `--container-name <name>`: Docker container name. Choose a distinct name for each Docker runner; the default remains `upstand-dgrunner-linux` for compatibility.
-- `--docker-socket`: Explicitly mount `/var/run/docker.sock` into the container. Workflows can gain control over the Docker host through this socket.
+- `--docker-socket`: Explicitly mount `/var/run/docker.sock` into the container and grant the runner the socket's numeric group (detected on Linux/macOS; GID 0 for Windows Docker Desktop). Workflows can gain control over the Docker host through this socket.
 - `--force`: Bypass critical pre-flight failures at your own risk.
 - `--no-service`: Configure without immediately starting the runner. Windows mode is a background process, not an installed OS service.
 
@@ -716,9 +716,9 @@ This is expected behavior from GitHub Actions. The runner will automatically ret
   - Enforces strict typechecks, unit tests, bundle builds, and npm package integrity validation (`npm pack --dry-run`).
 
 - **Automated Release & Publishing ([`.github/workflows/release.yml`](.github/workflows/release.yml))**:
-  - Triggers when a matching semver git tag is pushed (for example, `v2.0.0`).
+  - Triggers when a version increase is merged to `main`, or when a matching semver git tag is pushed (for example, `v2.0.0`). A merge that does not change `package.json`'s version is skipped.
   - Tests and builds the package before a separate least-privilege npm OIDC publish job publishes the verified tarball with provenance. No static npm token is used.
-  - Creates the GitHub Release only after npm publishing succeeds and attaches the package tarball.
+  - After npm publishing succeeds, creates the version tag and GitHub Release and attaches the package tarball. To release a new version, bump both `package.json` and `package-lock.json` in the PR; merging the bump starts the release automatically.
 
 ### Setting up npm Trusted Publisher (OIDC)
 
@@ -727,7 +727,7 @@ To configure npm to publish without static tokens:
 2. Go to package `@upstand/dgrunner` (or create it under `@upstand`).
 3. Click **Settings** ➔ **Publishing Access** ➔ **Add Publishing Access** ➔ **GitHub Actions**.
 4. Set the repository name (`UpstandPlatform/dgrunner`) and specify the workflow file name (`release.yml`).
-5. The release workflow checks that the pushed tag matches `package.json`, then publishes the verified package with provenance.
+5. The release workflow publishes only after its verification matrix passes. For merge-triggered releases, ensure the npm Trusted Publisher is configured for `release.yml` in `UpstandPlatform/dgrunner`.
 
 ---
 

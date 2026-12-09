@@ -2,6 +2,7 @@ name: Release and publish to npm
 
 on:
   push:
+    branches: [main]
     tags:
       - 'v*.*.*'
 
@@ -9,7 +10,83 @@ permissions:
   contents: read
 
 jobs:
+  resolve_release:
+    name: Resolve release version
+    runs-on: ubuntu-24.04
+    outputs:
+      should_release: ${{ steps.resolve.outputs.should_release }}
+      version: ${{ steps.resolve.outputs.version }}
+      tag: ${{ steps.resolve.outputs.tag }}
+    steps:
+      - name: Checkout pushed source and tags
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Resolve and validate release version
+        id: resolve
+        shell: bash
+        env:
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          package_version="$(node -p "require('./package.json').version")"
+          release_tag="v$package_version"
+
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            test "$GITHUB_REF_NAME" = "$release_tag"
+            node - "$package_version" <<'NODE'
+            const version = process.argv[2];
+            if (!/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(version)) {
+              throw new Error("Release versions must be stable semver values (X.Y.Z).");
+            }
+            NODE
+            git fetch origin main --no-tags
+            git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+            echo "version=$package_version" >> "$GITHUB_OUTPUT"
+            echo "tag=$release_tag" >> "$GITHUB_OUTPUT"
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [[ "$PUSH_BEFORE" =~ ^0+$ ]]; then
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          previous_version="$(git show "$PUSH_BEFORE:package.json" | node -e 'let input=""; process.stdin.on("data", chunk => input += chunk); process.stdin.on("end", () => console.log(JSON.parse(input).version))')"
+          if [[ "$previous_version" == "$package_version" ]]; then
+            echo "Package version is unchanged; skipping release."
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          node - "$previous_version" "$package_version" <<'NODE'
+          const [previous, current] = process.argv.slice(2);
+          const parse = (version) => {
+            const match = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.exec(version);
+            return match?.slice(1).map(BigInt) ?? null;
+          };
+          const before = parse(previous);
+          const after = parse(current);
+          if (!before || !after) throw new Error("Release versions must be stable semver values (X.Y.Z).");
+          const comparison = after.findIndex((part, index) => part !== before[index]);
+          if (comparison === -1 || after[comparison] <= before[comparison]) {
+            throw new Error(`package.json version must increase (previous ${previous}, current ${current}).`);
+          }
+          NODE
+
+          if git show-ref --verify --quiet "refs/tags/$release_tag"; then
+            echo "::error::Release tag $release_tag already exists; refusing to publish the same version again."
+            exit 1
+          fi
+
+          echo "version=$package_version" >> "$GITHUB_OUTPUT"
+          echo "tag=$release_tag" >> "$GITHUB_OUTPUT"
+          echo "should_release=true" >> "$GITHUB_OUTPUT"
+
   verify:
+    needs: resolve_release
+    if: needs.resolve_release.outputs.should_release == 'true'
     name: Verify on ${{ matrix.os }} (Node ${{ matrix.node-version }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
@@ -30,13 +107,20 @@ jobs:
           node-version: ${{ matrix.node-version }}
           cache: npm
 
-      - name: Verify tag matches package version
+      - name: Verify release version and source commit
         shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.resolve_release.outputs.tag }}
         run: |
           package_version="$(node -p "require('./package.json').version")"
-          test "$GITHUB_REF_NAME" = "v$package_version"
-          git fetch origin main --no-tags
-          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+          test "$RELEASE_TAG" = "v$package_version"
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            test "$GITHUB_REF_NAME" = "$RELEASE_TAG"
+            git fetch origin main --no-tags
+            git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+          else
+            test "$GITHUB_REF_NAME" = "main"
+          fi
 
       - name: Install dependencies
         run: npm ci
@@ -74,7 +158,8 @@ jobs:
 
   publish:
     name: Publish verified package to npm
-    needs: verify
+    needs: [resolve_release, verify]
+    if: ${{ always() && needs.resolve_release.outputs.should_release == 'true' && needs.verify.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -100,7 +185,8 @@ jobs:
 
   github-release:
     name: Create GitHub release
-    needs: publish
+    needs: [resolve_release, publish]
+    if: ${{ always() && needs.resolve_release.outputs.should_release == 'true' && needs.publish.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -115,4 +201,10 @@ jobs:
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes --title "$GITHUB_REF_NAME" release/*.tgz --repo "$GITHUB_REPOSITORY"
+          RELEASE_TAG: ${{ needs.resolve_release.outputs.tag }}
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == "branch" ]]; then
+            gh release create "$RELEASE_TAG" --target "$GITHUB_SHA" --generate-notes --title "$RELEASE_TAG" release/*.tgz --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$RELEASE_TAG" --verify-tag --generate-notes --title "$RELEASE_TAG" release/*.tgz --repo "$GITHUB_REPOSITORY"
+          fi
