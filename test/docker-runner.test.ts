@@ -22,6 +22,7 @@ import {
   DGRUNNER_VOLUME_MANAGED_LABEL,
   DGRUNNER_VOLUME_CONTAINER_LABEL,
   getDefaultDockerRunnerName,
+  normalizeDockerSocketGroupId,
   getDockerRunnerStatus,
   getDockerRunnerWorkVolumeName,
   removeDockerRunner,
@@ -50,6 +51,15 @@ describe("Docker Runner Module", () => {
     expect(first).toMatch(/^dgrunner-work-[a-f0-9]{16}$/);
     expect(second).not.toBe(first);
     expect(getDockerRunnerWorkVolumeName("runner-one")).toBe(first);
+  });
+
+  it("normalizes Docker socket group IDs for supported host platforms", () => {
+    expect(normalizeDockerSocketGroupId("win32", "ignored")).toBe("0");
+    expect(normalizeDockerSocketGroupId("linux", "998\n")).toBe("998");
+    expect(normalizeDockerSocketGroupId("darwin", "20")).toBe("20");
+    expect(normalizeDockerSocketGroupId("linux", "not-a-gid")).toBeNull();
+    expect(normalizeDockerSocketGroupId("linux", "-1")).toBeNull();
+    expect(normalizeDockerSocketGroupId("freebsd", "0")).toBeNull();
   });
 
   it("generates distinct stable default runner names for custom containers", () => {
@@ -137,6 +147,8 @@ describe("Docker Runner Module", () => {
     const configureCall = execCommandMock.mock.calls.find((call) => call[1]?.[0] === "exec");
     expect(runCall).toBeDefined();
     expect(runCall?.[1]).not.toContain("/var/run/docker.sock:/var/run/docker.sock");
+    expect(runCall?.[1]).not.toContain("--group-add");
+    expect(execCommandMock.mock.calls.some((call) => call[0] === "stat")).toBe(false);
     expect(runCall?.[1]).not.toContain(token);
     expect(runCall?.[1]).toContain(getDockerRunnerWorkVolumeName("test-runner") + ":/home/runner/_work");
     expect(runCall?.[1]).not.toContain("dgrunner-linux-work:/home/runner/_work");
@@ -214,6 +226,9 @@ describe("Docker Runner Module", () => {
   });
 
   it("mounts the host Docker socket only when explicitly requested", async () => {
+    if (process.platform !== "win32") {
+      execCommandMock.mockResolvedValueOnce({ exitCode: 0, stdout: "998\n", stderr: "" });
+    }
     execCommandMock
       .mockResolvedValueOnce({ exitCode: 1, stdout: "", stderr: "not found" })
       .mockResolvedValueOnce({ exitCode: 1, stdout: "", stderr: "Error: no such volume" })
@@ -231,6 +246,24 @@ describe("Docker Runner Module", () => {
     expect(result.success).toBe(true);
     const runCall = execCommandMock.mock.calls.find((call) => call[1]?.[0] === "run");
     expect(runCall?.[1]).toContain("/var/run/docker.sock:/var/run/docker.sock");
+    const groupAddIndex = runCall?.[1]?.indexOf("--group-add") ?? -1;
+    expect(groupAddIndex).toBeGreaterThanOrEqual(0);
+    expect(runCall?.[1]?.[groupAddIndex + 1]).toBe(process.platform === "win32" ? "0" : "998");
+  });
+
+  it.skipIf(process.platform === "win32")("fails before replacing a runner when the socket group cannot be detected", async () => {
+    execCommandMock.mockResolvedValueOnce({ exitCode: 1, stdout: "", stderr: "stat: socket not found" });
+
+    const result = await startDockerRunner({
+      containerName: "test-runner",
+      url: "https://github.com/example/repo",
+      token: "runner-token-value-123456",
+      mountDockerSocket: true,
+    });
+
+    expect(result.success).toBe(false);
+    expect(result.output).toContain("Could not determine the numeric group ID");
+    expect(execCommandMock).toHaveBeenCalledTimes(1);
   });
 
   it("removes its workspace volume after successful runner removal", async () => {

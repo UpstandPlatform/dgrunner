@@ -43,7 +43,7 @@ dgrunner setup --env native
 dgrunner setup --env wsl --distro Ubuntu-24.04
 ~~~
 
-The `native` and `wsl` modes are Linux targets. On Windows, `--env docker` provisions a Linux runner container. Docker supports `--image` for custom images and `--docker-socket` only when a workflow truly needs to control the host Docker daemon. Access to the Docker socket grants powerful host-level control; it is not enabled by default.
+The `native` and `wsl` modes are Linux targets. On Windows, `--env docker` provisions a Linux runner container. Docker supports `--image` for custom images and `--docker-socket` only when a workflow truly needs to control the host Docker daemon. When enabled, dgrunner adds the socket's numeric GID as a supplementary group for the non-root runner so socket permissions work without changing the socket mode or running the runner as root. On Windows, it uses GID `0` for Docker Desktop's Linux socket. Access to the Docker socket grants powerful host-level control; it is not enabled by default.
 
 4. Use default labels unless the workflows require custom labels. If custom labels are needed, ensure every corresponding workflow `runs-on` label matches exactly. Do not omit `self-hosted` when explicitly specifying labels.
 5. Keep self-hosted runners limited to trusted private repositories or trusted organizations. Do not execute pull-request code from public forks on a machine with secrets, internal network access, or valuable local data.
