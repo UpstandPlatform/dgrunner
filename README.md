@@ -716,7 +716,7 @@ This is expected behavior from GitHub Actions. The runner will automatically ret
   - Enforces strict typechecks, unit tests, bundle builds, and npm package integrity validation (`npm pack --dry-run`).
 
 - **Automated Release & Publishing ([`.github/workflows/release.yml`](.github/workflows/release.yml))**:
-  - Triggers when a version increase is merged to `main`, or when a matching semver git tag is pushed (for example, `v2.0.0`). A merge that does not change `package.json`'s version is skipped.
+  - Triggers when a version increase is merged to `main`, when an untagged version remains after an interrupted release, or when a matching semver git tag is pushed (for example, `v2.0.0`). A `main` push with no pending version is skipped.
   - Tests and builds the package before a separate least-privilege npm OIDC publish job publishes the verified tarball with provenance. No static npm token is used.
   - After npm publishing succeeds, creates the version tag and GitHub Release and attaches the package tarball. To release a new version, bump both `package.json` and `package-lock.json` in the PR; merging the bump starts the release automatically.
 
