@@ -15,6 +15,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       should_release: ${{ steps.resolve.outputs.should_release }}
+      should_publish: ${{ steps.resolve.outputs.should_publish }}
       version: ${{ steps.resolve.outputs.version }}
       tag: ${{ steps.resolve.outputs.tag }}
     steps:
@@ -31,17 +32,23 @@ jobs:
         run: |
           package_version="$(node -p "require('./package.json').version")"
           release_tag="v$package_version"
+          node -e '
+          const version = process.argv[1];
+          if (!/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(version)) {
+            throw new Error("Release versions must be stable semver values (X.Y.Z).");
+          }
+          ' "$package_version"
 
           if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
             test "$GITHUB_REF_NAME" = "$release_tag"
-            node - "$package_version" <<'NODE'
-            const version = process.argv[2];
-            if (!/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(version)) {
-              throw new Error("Release versions must be stable semver values (X.Y.Z).");
-            }
-            NODE
             git fetch origin main --no-tags
             git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+            published_version="$(npm view "@upstand/dgrunner@$package_version" version 2>/dev/null || true)"
+            if [[ "$published_version" == "$package_version" ]]; then
+              echo "should_publish=false" >> "$GITHUB_OUTPUT"
+            else
+              echo "should_publish=true" >> "$GITHUB_OUTPUT"
+            fi
             echo "version=$package_version" >> "$GITHUB_OUTPUT"
             echo "tag=$release_tag" >> "$GITHUB_OUTPUT"
             echo "should_release=true" >> "$GITHUB_OUTPUT"
@@ -50,36 +57,43 @@ jobs:
 
           if [[ "$PUSH_BEFORE" =~ ^0+$ ]]; then
             echo "should_release=false" >> "$GITHUB_OUTPUT"
+            echo "should_publish=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
           previous_version="$(git show "$PUSH_BEFORE:package.json" | node -e 'let input=""; process.stdin.on("data", chunk => input += chunk); process.stdin.on("end", () => console.log(JSON.parse(input).version))')"
-          if [[ "$previous_version" == "$package_version" ]]; then
-            echo "Package version is unchanged; skipping release."
+          if [[ "$previous_version" != "$package_version" ]]; then
+            node -e '
+            const [previous, current] = process.argv.slice(1);
+            const parse = (version) => {
+              const match = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.exec(version);
+              return match?.slice(1).map(BigInt) ?? null;
+            };
+            const before = parse(previous);
+            const after = parse(current);
+            if (!before || !after) throw new Error("Release versions must be stable semver values (X.Y.Z).");
+            const comparison = after.findIndex((part, index) => part !== before[index]);
+            if (comparison === -1 || after[comparison] <= before[comparison]) {
+              throw new Error(`package.json version must increase (previous ${previous}, current ${current}).`);
+            }
+            ' "$previous_version" "$package_version"
+          else
+            echo "The version bump is already on main; checking for a pending, untagged release."
+          fi
+
+          if git show-ref --verify --quiet "refs/tags/$release_tag"; then
+            echo "Release tag $release_tag already exists; skipping the main-branch release."
             echo "should_release=false" >> "$GITHUB_OUTPUT"
+            echo "should_publish=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
-          node - "$previous_version" "$package_version" <<'NODE'
-          const [previous, current] = process.argv.slice(2);
-          const parse = (version) => {
-            const match = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.exec(version);
-            return match?.slice(1).map(BigInt) ?? null;
-          };
-          const before = parse(previous);
-          const after = parse(current);
-          if (!before || !after) throw new Error("Release versions must be stable semver values (X.Y.Z).");
-          const comparison = after.findIndex((part, index) => part !== before[index]);
-          if (comparison === -1 || after[comparison] <= before[comparison]) {
-            throw new Error(`package.json version must increase (previous ${previous}, current ${current}).`);
-          }
-          NODE
-
-          if git show-ref --verify --quiet "refs/tags/$release_tag"; then
-            echo "::error::Release tag $release_tag already exists; refusing to publish the same version again."
-            exit 1
+          published_version="$(npm view "@upstand/dgrunner@$package_version" version 2>/dev/null || true)"
+          if [[ "$published_version" == "$package_version" ]]; then
+            echo "should_publish=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_publish=true" >> "$GITHUB_OUTPUT"
           fi
-
           echo "version=$package_version" >> "$GITHUB_OUTPUT"
           echo "tag=$release_tag" >> "$GITHUB_OUTPUT"
           echo "should_release=true" >> "$GITHUB_OUTPUT"
@@ -159,7 +173,7 @@ jobs:
   publish:
     name: Publish verified package to npm
     needs: [resolve_release, verify]
-    if: ${{ always() && needs.resolve_release.outputs.should_release == 'true' && needs.verify.result == 'success' }}
+    if: ${{ always() && needs.resolve_release.outputs.should_release == 'true' && needs.resolve_release.outputs.should_publish == 'true' && needs.verify.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -185,8 +199,8 @@ jobs:
 
   github-release:
     name: Create GitHub release
-    needs: [resolve_release, publish]
-    if: ${{ always() && needs.resolve_release.outputs.should_release == 'true' && needs.publish.result == 'success' }}
+    needs: [resolve_release, verify, publish]
+    if: ${{ always() && needs.resolve_release.outputs.should_release == 'true' && needs.verify.result == 'success' && (needs.publish.result == 'success' || needs.resolve_release.outputs.should_publish == 'false') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
